@@ -1,0 +1,10 @@
+ImageNet-1k/
+output_dir_linear/
+output_dir_mlp/
+output_dir_tf/
+output_linprobe_linear/
+output_linprobe_mlp/
+output_linprobe_tf/
+nohup.out
+.env
+mae_pretrain_vit_base.pth

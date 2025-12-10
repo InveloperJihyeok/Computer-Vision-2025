@@ -22,11 +22,11 @@ import torch.backends.cudnn as cudnn
 from torch.utils.tensorboard import SummaryWriter
 import torchvision.transforms as transforms
 import torchvision.datasets as datasets
-
 import timm
 
 assert timm.__version__ == "0.3.2" # version check
 from timm.models.layers import trunc_normal_
+from timm.models.vision_transformer import Block
 
 import util.misc as misc
 from util.pos_embed import interpolate_pos_embed
@@ -38,6 +38,68 @@ import models_vit
 
 from engine_finetune import train_one_epoch, evaluate
 
+import torch.nn as nn
+
+# ---------------------------- Revised part (start) ----------------------------
+class MLPHead(nn.Module):
+    """
+    MLP Head for Non-linear Probing.
+    Replaces the standard Linear Head with a simple two-layer MLP (Linear -> ReLU -> Linear)
+    to measure the hidden non-linear potential of MAE features.
+    """
+    def __init__(self, in_features, num_classes, hidden_dim_ratio=0.5):
+        super().__init__()
+        hidden_dim = int(in_features * hidden_dim_ratio)
+        self.net = nn.Sequential(
+            nn.Linear(in_features, hidden_dim), # First Linear layer
+            nn.ReLU(),                          # Non-linearity
+            nn.Linear(hidden_dim, num_classes)  # Final Linear layer
+        )
+    def forward(self, x):
+        return self.net(x)
+
+class TransformerHead(nn.Module):
+    """
+    MAE Feature를 위한 단일 Transformer Block 기반의 Head.
+    입력: CLS Token Feature (N, D) -> 변환: (N, 1, D)
+    """
+    def __init__(self, embed_dim, num_classes, num_heads=16, mlp_ratio=4, norm_layer=nn.LayerNorm):
+        super().__init__()
+        
+        # 1. 단일 Transformer Block 정의
+        # MAE의 Block 정의와 유사하게 설정
+        self.transformer_block = Block(
+            dim=embed_dim, 
+            num_heads=num_heads, 
+            mlp_ratio=mlp_ratio, 
+            qkv_bias=True, 
+            qk_scale=None, 
+            drop_path=0.0, # 드롭아웃 없이 설정
+            norm_layer=norm_layer
+        )
+        
+        # 2. 최종 LayerNorm (Optional, 블록 내부에 이미 있으므로 최종 출력을 위한 정규화)
+        self.norm = norm_layer(embed_dim) 
+        
+        # 3. 최종 분류기
+        self.head = nn.Linear(embed_dim, num_classes) 
+
+    def forward(self, x):
+        # 1. 입력 형태 변환: (N, D) -> (N, 1, D) (시퀀스 형식)
+        x = x.unsqueeze(1) 
+        
+        # 2. Transformer Block 적용
+        x = self.transformer_block(x)
+        
+        # 3. 최종 LayerNorm 적용
+        x = self.norm(x)
+        
+        # 4. 출력 형태 변환 및 CLS 토큰 추출: (N, 1, D) -> (N, D)
+        x = x.squeeze(1) 
+        
+        # 5. 최종 Linear 분류기 적용
+        return self.head(x)
+# ---------------------------- Revised part (end) ----------------------------
 
 def get_args_parser():
     parser = argparse.ArgumentParser('MAE linear probing for image classification', add_help=False)
@@ -73,6 +135,9 @@ def get_args_parser():
     parser.set_defaults(global_pool=False)
     parser.add_argument('--cls_token', action='store_false', dest='global_pool',
                         help='Use class token instead of global pool for classification')
+    # ---------------------------- Revised part (start) ----------------------------
+    parser.add_argument('--head_type', default='linear')
+    # ---------------------------- Revised part (end) ----------------------------
 
     # Dataset parameters
     parser.add_argument('--data_path', default='/datasets01/imagenet_full_size/061417/', type=str,
@@ -214,12 +279,35 @@ def main(args):
         else:
             assert set(msg.missing_keys) == {'head.weight', 'head.bias'}
 
-        # manually initialize fc layer: following MoCo v3
-        trunc_normal_(model.head.weight, std=0.01)
-
     # for linear prob only
-    # hack: revise model's head with BN
-    model.head = torch.nn.Sequential(torch.nn.BatchNorm1d(model.head.in_features, affine=False, eps=1e-6), model.head)
+    
+    # ---------------------------- Revised part (start) ----------------------------
+    in_features = model.head.in_features
+    nb_classes = args.nb_classes
+    if args.head_type == 'linear':
+        model.head = torch.nn.Sequential(torch.nn.BatchNorm1d(model.head.in_features, affine=False, eps=1e-6), model.head)
+        trunc_normal_(model.head.weight, std=0.01)
+    
+    elif args.head_type == 'mlp':
+        model.head = torch.nn.Sequential(
+            torch.nn.BatchNorm1d(in_features, affine=False, eps=1e-6),
+            MLPHead(in_features, args.nb_classes, hidden_dim_ratio=0.5)
+        )
+        trunc_normal_(model.head[-1].net[-1].weight, std=0.01)
+    
+    elif args.head_type == 'transformer':
+        new_head_module = TransformerHead(
+            embed_dim=in_features, 
+            num_classes=nb_classes,
+        )
+        model.head = torch.nn.Sequential(
+            # 이전 Linear Probing에서 사용한 BatchNorm 유지
+            torch.nn.BatchNorm1d(in_features, affine=False, eps=1e-6), 
+            new_head_module # Transformer Head 삽입
+        )
+        trunc_normal_(model.head[-1].head.weight, std=0.01)
+    # ---------------------------- Revised part (end) ----------------------------
+    
     # freeze all but the head
     for _, p in model.named_parameters():
         p.requires_grad = False
